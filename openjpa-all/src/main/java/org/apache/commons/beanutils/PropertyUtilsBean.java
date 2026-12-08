@@ -988,7 +988,7 @@ public class PropertyUtilsBean {
 
         java.util.List filteredList = new java.util.ArrayList(descriptors.length);
         for (int i = 0; i < descriptors.length; i++) {
-            if (!"class".equals(descriptors[i].getName())) {
+            if (!"class".equals(descriptors[i].getName()) && !"declaringClass".equals(descriptors[i].getName())) {
                 filteredList.add(descriptors[i]);
             }
         }
