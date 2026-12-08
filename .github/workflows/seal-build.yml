@@ -1,0 +1,112 @@
+# Sealed build for OpenJPA 2.4.3 (upstream ships no GitHub Actions CI).
+# Toolchain mirrors the release manifest: Build-Jdk 1.7.0_79, Maven 3.5.2.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      JDK_TARBALL: zulu7.56.0.11-ca-jdk7.0.352-linux_x64
+      MAVEN_VERSION: 3.5.2
+      MAVEN_OPTS: -Xmx2g -XX:MaxPermSize=512m -Dhttps.protocols=TLSv1.2
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache toolchain downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/seal-tools
+          key: seal-tools-${{ runner.os }}-${{ runner.arch }}-${{ env.JDK_TARBALL }}-maven-${{ env.MAVEN_VERSION }}
+
+      - name: Cache Maven repository
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: m2-${{ runner.os }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            m2-${{ runner.os }}-
+
+      - name: Install JDK 7 and Maven 3.5.2
+        run: |
+          mkdir -p ~/seal-tools
+          cd ~/seal-tools
+          if [ ! -d "$JDK_TARBALL" ]; then
+            curl -fsSL -o jdk.tgz "https://cdn.azul.com/zulu/bin/${JDK_TARBALL}.tar.gz"
+            tar xzf jdk.tgz && rm jdk.tgz
+          fi
+          if [ ! -d "apache-maven-${MAVEN_VERSION}" ]; then
+            curl -fsSL -o mvn.tgz "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz"
+            tar xzf mvn.tgz && rm mvn.tgz
+          fi
+          echo "JAVA_HOME=$HOME/seal-tools/$JDK_TARBALL" >> "$GITHUB_ENV"
+          echo "$HOME/seal-tools/$JDK_TARBALL/bin" >> "$GITHUB_PATH"
+          echo "$HOME/seal-tools/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+
+      # Full reactor install with the default test-derby profile (embedded Derby).
+      # Surefire pinned to 2.18.1: the root pom's 2.19.1 mishandles the
+      # "org/apache/openjpa/**/*.*.class" excludes in several module poms and
+      # silently runs zero tests there. checkstyle/rat/findbugs are lint gates.
+      - name: Build and test
+        run: |
+          java -version
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn -B -V -e clean install -Dcheckstyle.skip=true -Drat.skip=true -Dfindbugs.skip=true \
+              -Dmaven.surefire.version=2.18.1 -Dtest=${{ inputs.test-filter }} -DfailIfNoTests=false
+          else
+            mvn -B -V -e clean install -Dcheckstyle.skip=true -Drat.skip=true -Dfindbugs.skip=true \
+              -Dmaven.surefire.version=2.18.1
+          fi
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: openjpa-all-jars
+          path: |
+            openjpa-all/target/openjpa-all-2.4.3.jar
+            openjpa-all/target/openjpa-all-2.4.3-tests.jar
+          if-no-files-found: error
+
+      - name: Test summary
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, os, xml.etree.ElementTree as ET
+          mods = {}
+          skips = {}
+          tot = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
+          for f in glob.glob("**/target/surefire-reports/TEST-*.xml", recursive=True):
+              mod = f.split("/target/surefire-reports/")[0]
+              try:
+                  root = ET.parse(f).getroot()
+              except Exception as e:
+                  print("unparseable", f, e)
+                  continue
+              m = mods.setdefault(mod, {"tests": 0, "failures": 0, "errors": 0, "skipped": 0})
+              for k in m:
+                  v = int(float(root.get(k, "0") or 0))
+                  m[k] += v
+                  tot[k] += v
+              for tc in root.iter("testcase"):
+                  s = tc.find("skipped")
+                  if s is not None:
+                      reason = (s.get("message") or "no message (@Ignore / assumption / JUnit3 disabled)").strip().splitlines()[0][:150]
+                      skips.setdefault(reason, []).append(tc.get("classname", "") + "." + tc.get("name", ""))
+          print("%-60s %6s %6s %6s %6s" % ("module", "tests", "fail", "err", "skip"))
+          for mod in sorted(mods):
+              m = mods[mod]
+              print("%-60s %6d %6d %6d %6d" % (mod, m["tests"], m["failures"], m["errors"], m["skipped"]))
+          print("SKIPPED TESTS BY REASON:")
+          for reason, names in sorted(skips.items()):
+              print("  [%d] %s: %s" % (len(names), reason, ", ".join(names[:12]) + (" ..." if len(names) > 12 else "")))
+          passed = tot["tests"] - tot["failures"] - tot["errors"] - tot["skipped"]
+          print("TOTAL tests run=%d passed=%d failures=%d errors=%d skipped=%d" % (tot["tests"], passed, tot["failures"], tot["errors"], tot["skipped"]))
+          EOF
